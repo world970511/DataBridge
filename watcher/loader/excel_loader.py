@@ -22,6 +22,112 @@ from watcher.loader._utils import (
 logger = logging.getLogger(__name__)
 
 
+def register_excel(file_path: str, data_category: str = "statistics") -> list[str]:
+    """
+    Excel 파일의 메타데이터만 카탈로그에 등록 (DB 적재 없음).
+
+    파일을 읽어 시트별 컬럼 정보, 행 수, Rich Catalog 메타데이터를 추출하고
+    catalog_tables에 load_status='pending'으로 등록합니다.
+    실제 DB 테이블 생성은 사용자가 요청할 때 load_excel()로 수행합니다.
+
+    Args:
+        file_path: Excel 파일 경로.
+        data_category: content_analyzer가 결정한 카테고리 (기본 "statistics").
+
+    Returns: 등록된 테이블 이름들의 리스트 (실패 시 빈 리스트).
+    """
+    path = Path(file_path)
+    base_name = sanitize_table_name(path.stem)
+    registered_tables = []
+
+    try:
+        fmt = _detect_excel_format(path)
+        if fmt == "xml_spreadsheet":
+            sheets = _parse_xml_spreadsheet(file_path)
+            if not sheets:
+                log_file_process(file_path, "excel", "register", None, "failed", "XML parse empty")
+                return []
+        else:
+            engine = "xlrd" if fmt == "xls_binary" else "openpyxl"
+            xls = pd.ExcelFile(file_path, engine=engine)
+            sheets = {}
+            for sheet_name in xls.sheet_names:
+                df = pd.read_excel(xls, sheet_name=sheet_name)
+                if not df.empty:
+                    sheets[sheet_name] = df
+
+        if not sheets:
+            log_file_process(file_path, "excel", "register", None, "failed", "All sheets empty")
+            return []
+
+        for sheet_name, df in sheets.items():
+            if len(sheets) == 1:
+                table_name = base_name
+            else:
+                sheet_safe = sanitize_table_name(sheet_name)
+                table_name = f"{base_name}_{sheet_safe}"
+
+            df.columns = [sanitize_table_name(str(c)) for c in df.columns]
+
+            # Rich Catalog 메타데이터 생성
+            try:
+                from watcher.metadata_generator import generate_rich_metadata
+                metadata = generate_rich_metadata(
+                    df=df, table_name=table_name,
+                    source_file=file_path, data_category=data_category,
+                )
+            except Exception:
+                metadata = None
+
+            columns_info = [
+                {"name": col, "dtype": str(df[col].dtype)}
+                for col in df.columns
+            ]
+            register_kwargs = dict(
+                table_name=table_name,
+                source_file=file_path,
+                file_type="excel",
+                row_count=len(df),
+                column_count=len(df.columns),
+                columns_json=columns_info,
+                load_status="pending",
+            )
+            if metadata:
+                register_kwargs.update(
+                    description=metadata.description,
+                    data_category=metadata.data_category,
+                    tags=metadata.tags,
+                    column_descriptions=metadata.column_descriptions,
+                    sample_values=metadata.sample_values,
+                    numeric_ratio=metadata.numeric_ratio,
+                    avg_text_length=metadata.avg_text_length,
+                )
+            register_table(**register_kwargs)
+
+            registered_tables.append(table_name)
+            logger.info(f"Excel sheet registered (pending): {sheet_name} → {table_name} ({len(df)} rows)")
+
+        log_file_process(
+            file_path, "excel", "register",
+            ",".join(registered_tables) if registered_tables else None,
+            "success" if registered_tables else "failed",
+        )
+
+        if registered_tables:
+            from notifications.dispatcher import emit_event
+            emit_event("file.registered", {
+                "tables": registered_tables, "count": len(registered_tables),
+                "file": path.name, "status": "pending",
+            })
+
+        return registered_tables
+
+    except Exception as e:
+        logger.exception(f"Failed to register Excel: {file_path}")
+        log_file_process(file_path, "excel", "register", None, "failed", str(e))
+        return []
+
+
 def load_excel(file_path: str, data_category: str = "statistics") -> list[str]:
     """
     Excel 파일의 모든 시트를 순회하며 각 시트를 PostgreSQL 테이블로 적재.
@@ -104,6 +210,7 @@ def load_excel(file_path: str, data_category: str = "statistics") -> list[str]:
                 row_count=len(df),
                 column_count=len(df.columns),
                 columns_json=columns_info,
+                load_status="loaded",
             )
             if metadata:
                 register_kwargs.update(
@@ -343,6 +450,7 @@ def _load_sheets(
             row_count=len(df),
             column_count=len(df.columns),
             columns_json=columns_info,
+            load_status="loaded",
         )
         if metadata:
             register_kwargs.update(

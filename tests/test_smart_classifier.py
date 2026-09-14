@@ -146,12 +146,12 @@ class TestReadDataframeForAnalysis:
 class TestSmartRouting:
     """스마트 분류기의 라우팅 로직 통합 테스트."""
 
-    @patch("watcher.classifier._load_to_db_directly")
+    @patch("watcher.classifier._register_to_catalog")
     @patch("watcher.classifier._route_spreadsheet_as_document")
     def test_statistics_routes_to_db(
         self, mock_doc_route, mock_db_route, statistics_csv
     ):
-        """통계형 CSV는 DB로 라우팅됩니다."""
+        """통계형 CSV는 카탈로그에 등록됩니다."""
         _route_to_db_loader(statistics_csv, "csv")
 
         mock_db_route.assert_called_once()
@@ -161,7 +161,7 @@ class TestSmartRouting:
         call_kwargs = mock_db_route.call_args
         assert call_kwargs is not None
 
-    @patch("watcher.classifier._load_to_db_directly")
+    @patch("watcher.classifier._register_to_catalog")
     @patch("watcher.classifier._route_spreadsheet_as_document")
     def test_document_routes_to_chromadb(
         self, mock_doc_route, mock_db_route, document_csv
@@ -172,7 +172,7 @@ class TestSmartRouting:
         mock_doc_route.assert_called_once()
         mock_db_route.assert_not_called()
 
-    @patch("watcher.classifier._load_to_db_directly")
+    @patch("watcher.classifier._register_to_catalog")
     @patch("watcher.classifier._route_spreadsheet_as_document")
     def test_reference_routes_to_chromadb(
         self, mock_doc_route, mock_db_route, reference_csv
@@ -183,7 +183,7 @@ class TestSmartRouting:
         mock_doc_route.assert_called_once()
         mock_db_route.assert_not_called()
 
-    @patch("watcher.classifier._load_to_db_directly")
+    @patch("watcher.classifier._register_to_catalog")
     def test_analysis_failure_falls_back_to_db(self, mock_db_route):
         """분석 실패 시 기본 DB 적재로 폴백합니다."""
         # 존재하지 않는 파일 → DataFrame 읽기 실패 → 폴백

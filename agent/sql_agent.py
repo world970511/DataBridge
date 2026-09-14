@@ -190,6 +190,10 @@ def _handle_safe(question: str, sql: str, user_id: str) -> dict:
 
     validate_sql()로 재검증 후 execute_select()로 실행하고 결과를 요약합니다.
     """
+    load_error = _ensure_referenced_tables_loaded(sql, user_id)
+    if load_error:
+        return _error_result(load_error, question, sql=sql, user_id=user_id)
+
     # SELECT 검증
     is_valid, validation_msg = validate_sql(sql)
     if not is_valid:
@@ -260,6 +264,10 @@ def _handle_auto_allowed(question: str, sql: str, user_id: str) -> dict:
     """
     AUTO_ALLOWED (CREATE/INSERT/UPDATE) SQL 처리 — 승인 없이 즉시 실행.
     """
+    load_error = _ensure_referenced_tables_loaded(sql, user_id)
+    if load_error:
+        return _error_result(load_error, question, sql=sql, user_id=user_id)
+
     exec_result = execute_write(sql)
 
     if not exec_result["success"]:
@@ -519,3 +527,68 @@ def _error_result(
         "sql_category": sql_category,
         "approval_id": None,
     }
+
+
+# SQL에서 테이블 참조를 추출하는 패턴. 스키마 접두어(public.sales)는 건너뛰고 테이블명만 캡처.
+_TABLE_REF_PATTERN = re.compile(
+    r'\b(?:FROM|JOIN|INTO|UPDATE)\s+(?:"?\w+"?\.)?"?(\w+)"?',
+    re.IGNORECASE,
+)
+
+
+def _extract_referenced_tables(sql: str) -> list[str]:
+    """SQL의 FROM/JOIN/INTO/UPDATE 뒤 식별자를 순서대로 중복 없이 반환."""
+    return list(dict.fromkeys(_TABLE_REF_PATTERN.findall(sql)))
+
+
+def _ensure_referenced_tables_loaded(sql: str, user_id: str) -> str | None:
+    """
+    SQL에서 참조하는 테이블 중 pending 상태인 테이블을 실행 직전에 자동 적재.
+
+    실제로 SQL을 실행하는 경로(SAFE, AUTO_ALLOWED)에서만 호출합니다.
+    승인 대기·차단 SQL은 실행되지 않으므로 적재도 하지 않습니다.
+
+    - pending: on_demand_loader.load_table()로 적재
+    - failed: 매 쿼리마다 재시도하지 않고 오류 메시지 반환 (재시도는 데이터 관리 UI에서)
+    - 카탈로그에 없는 이름(컬럼명 오탐 등)은 무시
+
+    카탈로그 조회 자체가 실패하면(DB 미사용 환경 등) 기존 쿼리가 동작하도록 None을 반환합니다.
+
+    Returns:
+        적재 불가 시 사용자에게 보여줄 오류 메시지, 문제 없으면 None.
+    """
+    try:
+        from catalog.catalog import get_table_load_status
+        from watcher.loader.on_demand_loader import load_table
+    except Exception as e:
+        logger.debug(f"Skipping on-demand load check: {e}")
+        return None
+
+    for table_name in _extract_referenced_tables(sql):
+        try:
+            status = get_table_load_status(table_name)
+        except Exception as e:
+            logger.debug(f"Skipping on-demand load check: {e}")
+            return None
+
+        if status == "failed":
+            return (
+                f"'{table_name}' 테이블은 이전 적재에 실패한 상태입니다. "
+                f"데이터 관리 페이지에서 원본 파일을 확인한 뒤 재시도해 주세요."
+            )
+        if status != "pending":
+            continue
+
+        logger.info(f"Auto-loading pending table for query: {table_name}")
+        result = load_table(table_name)
+        log_action(
+            action_type="on_demand_load",
+            query_text=f"Auto-load table: {table_name}",
+            result_summary=result["message"],
+            status="success" if result["success"] else "failed",
+            user_id=user_id,
+        )
+        if not result["success"]:
+            return result["message"]
+
+    return None

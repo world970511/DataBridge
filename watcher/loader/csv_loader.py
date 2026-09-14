@@ -68,6 +68,92 @@ def detect_separator(file_path: str) -> str:
         return ","
 
 
+def register_csv(file_path: str, data_category: str = "statistics") -> Optional[str]:
+    """
+    CSV/TSV 파일의 메타데이터만 카탈로그에 등록 (DB 적재 없음).
+
+    파일을 읽어 컬럼 정보, 행 수, Rich Catalog 메타데이터를 추출하고
+    catalog_tables에 load_status='pending'으로 등록합니다.
+    실제 DB 테이블 생성은 사용자가 요청할 때 load_csv()로 수행합니다.
+
+    Args:
+        file_path: CSV/TSV 파일 경로.
+        data_category: content_analyzer가 결정한 카테고리 (기본 "statistics").
+
+    Returns: 등록된 테이블 이름 문자열 또는 실패 시 None.
+    """
+    path = Path(file_path)
+    table_name = sanitize_table_name(path.stem)
+
+    try:
+        sep = detect_separator(file_path)
+        df = _read_csv(file_path, sep)
+
+        if df.empty:
+            logger.warning(f"Empty CSV: {file_path}")
+            log_file_process(file_path, "csv", "register", table_name, "failed", "Empty file")
+            return None
+
+        # 컬럼명 정리
+        df.columns = [sanitize_table_name(str(c)) for c in df.columns]
+
+        # Rich Catalog 메타데이터 생성
+        try:
+            from watcher.metadata_generator import generate_rich_metadata
+            metadata = generate_rich_metadata(
+                df=df,
+                table_name=table_name,
+                source_file=file_path,
+                data_category=data_category,
+            )
+        except Exception as meta_err:
+            logger.warning(f"Metadata generation failed, registering with basic info: {meta_err}")
+            metadata = None
+
+        # 카탈로그에 메타데이터만 등록 (load_status='pending')
+        columns_info = [
+            {"name": col, "dtype": str(df[col].dtype)}
+            for col in df.columns
+        ]
+        register_kwargs = dict(
+            table_name=table_name,
+            source_file=file_path,
+            file_type="csv",
+            row_count=len(df),
+            column_count=len(df.columns),
+            columns_json=columns_info,
+            load_status="pending",
+        )
+        if metadata:
+            register_kwargs.update(
+                description=metadata.description,
+                data_category=metadata.data_category,
+                tags=metadata.tags,
+                column_descriptions=metadata.column_descriptions,
+                sample_values=metadata.sample_values,
+                numeric_ratio=metadata.numeric_ratio,
+                avg_text_length=metadata.avg_text_length,
+            )
+        register_table(**register_kwargs)
+
+        log_file_process(file_path, "csv", "register", table_name, "success")
+        logger.info(f"CSV registered (pending): {file_path} → {table_name} ({len(df)} rows)")
+
+        from notifications.dispatcher import emit_event
+        emit_event("file.registered", {
+            "table": table_name, "rows": len(df),
+            "columns": len(df.columns), "file": path.name,
+            "status": "pending",
+        })
+
+        return table_name
+
+    except Exception as e:
+        logger.exception(f"Failed to register CSV: {file_path}")
+        log_file_process(file_path, "csv", "register", table_name, "failed", str(e))
+        return None
+
+
 def load_csv(file_path: str, data_category: str = "statistics") -> Optional[str]:
     """
     CSV/TSV 파일을 pandas DataFrame으로 읽어 PostgreSQL 테이블로 적재.
@@ -130,6 +216,7 @@ def load_csv(file_path: str, data_category: str = "statistics") -> Optional[str]
             row_count=len(df),
             column_count=len(df.columns),
             columns_json=columns_info,
+            load_status="loaded",
         )
         if metadata:
             register_kwargs.update(

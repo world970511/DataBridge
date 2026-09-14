@@ -1,16 +1,17 @@
 """
-파일 유형 자동 분류 및 적절한 로더로 라우팅하는 모듈.
+파일 유형 자동 분류 및 메타데이터 등록 모듈.
 
 config/classification.yaml에 정의된 규칙(패턴 → 액션 매핑)을 기반으로
-파일 확장자를 분석하여 세 가지 액션 중 하나를 결정합니다:
-- load_to_db: CSV/Excel → PostgreSQL 적재 (csv_loader, excel_loader)
+파일 확장자를 분석하여 액션을 결정합니다:
+- load_to_db: CSV/Excel → 메타데이터만 카탈로그에 등록 (pending 상태)
+  실제 DB 적재는 사용자가 채팅/UI에서 요청할 때 온디맨드로 수행됩니다.
 - register_for_search: PDF/DOCX/TXT → 텍스트 추출 후 ChromaDB 저장 (document_loader)
 - ignore: 임시 파일, 시스템 파일 등 무시
 
 스마트 분류기 (Smart Classifier):
 CSV/Excel 파일의 경우 확장자 기반 분류 후 **내용 분석**을 추가로 수행합니다.
 content_analyzer 모듈이 DataFrame의 숫자 비율, 텍스트 길이 등을 분석하여
-통계형 데이터는 DB로, 문서형 데이터(테스트 케이스, 체크리스트 등)는 ChromaDB로
+통계형 데이터는 pending 상태로 등록, 문서형 데이터는 ChromaDB로
 자동 전환합니다. YAML 파일이 없으면 DEFAULT_RULES를 폴백으로 사용합니다.
 """
 
@@ -154,9 +155,9 @@ def _route_to_db_loader(file_path: str, file_type: str):
     df = _read_dataframe_for_analysis(file_path, file_type)
 
     if df is None or df.empty:
-        # 분석 불가 시 기본 동작 (DB 적재)
-        logger.debug(f"Cannot analyze content, falling back to DB: {file_path}")
-        _load_to_db_directly(file_path, file_type)
+        # 분석 불가 시 기본 동작 (메타데이터만 등록)
+        logger.debug(f"Cannot analyze content, registering metadata only: {file_path}")
+        _register_to_catalog(file_path, file_type)
         return
 
     try:
@@ -181,16 +182,16 @@ def _route_to_db_loader(file_path: str, file_type: str):
                 file_path, file_type, df, analysis.data_category
             )
         else:
-            # 통계형 데이터 → 기존 DB 적재 (data_category 전달)
-            _load_to_db_directly(
+            # 통계형 데이터 → 메타데이터만 등록 (pending 상태)
+            _register_to_catalog(
                 file_path, file_type, data_category=analysis.data_category
             )
 
     except Exception as e:
         logger.warning(
-            f"Smart classification failed, falling back to DB: {file_path} ({e})"
+            f"Smart classification failed, registering metadata only: {file_path} ({e})"
         )
-        _load_to_db_directly(file_path, file_type)
+        _register_to_catalog(file_path, file_type)
 
 
 def _read_dataframe_for_analysis(
@@ -246,11 +247,13 @@ def _read_dataframe_for_analysis(
         return None
 
 
-def _load_to_db_directly(
+def _register_to_catalog(
     file_path: str, file_type: str, data_category: str = "statistics"
 ):
     """
-    기존 DB 로더를 호출하여 파일을 PostgreSQL에 적재.
+    파일의 메타데이터만 카탈로그에 등록 (DB 적재 없음, pending 상태).
+
+    실제 DB 적재는 사용자가 채팅이나 UI에서 요청할 때 on_demand_loader를 통해 수행됩니다.
 
     Args:
         file_path: 파일 경로.
@@ -258,13 +261,13 @@ def _load_to_db_directly(
         data_category: content_analyzer가 결정한 카테고리 (기본 "statistics").
     """
     if file_type == "csv":
-        from watcher.loader.csv_loader import load_csv
-        load_csv(file_path, data_category=data_category)
+        from watcher.loader.csv_loader import register_csv
+        register_csv(file_path, data_category=data_category)
     elif file_type == "excel":
-        from watcher.loader.excel_loader import load_excel
-        load_excel(file_path, data_category=data_category)
+        from watcher.loader.excel_loader import register_excel
+        register_excel(file_path, data_category=data_category)
     else:
-        logger.warning(f"No DB loader for type: {file_type}")
+        logger.warning(f"No loader for type: {file_type}")
 
 
 def _route_spreadsheet_as_document(
@@ -295,9 +298,9 @@ def _route_spreadsheet_as_document(
         logger.exception(
             f"Failed to route spreadsheet as document: {file_path} ({e})"
         )
-        # 폴백: DB에 적재
-        logger.info(f"Falling back to DB loader: {file_path}")
-        _load_to_db_directly(file_path, file_type)
+        # 폴백: 메타데이터만 등록
+        logger.info(f"Falling back to catalog registration: {file_path}")
+        _register_to_catalog(file_path, file_type)
 
 
 def _read_full_dataframe(file_path: str, file_type: str) -> Optional[pd.DataFrame]:

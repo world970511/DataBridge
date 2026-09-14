@@ -38,20 +38,41 @@ def render_data_management_page():
 
 
 def _render_tables_tab():
-    """등록된 테이블 목록 + 삭제 요청 버튼."""
+    """등록된 테이블 목록 + 적재 상태 표시 + 적재/삭제 버튼."""
     tables = list_tables()
 
     if not tables:
         st.info("등록된 테이블이 없습니다.")
         return
 
-    st.markdown(f"### 등록된 테이블 ({len(tables)}건)")
+    # 상태별 카운트
+    loaded = sum(1 for t in tables if t.get("load_status", "loaded") == "loaded")
+    pending = sum(1 for t in tables if t.get("load_status") == "pending")
+    failed = sum(1 for t in tables if t.get("load_status") == "failed")
+
+    status_parts = [f"전체 {len(tables)}건"]
+    if loaded:
+        status_parts.append(f"적재됨 {loaded}")
+    if pending:
+        status_parts.append(f"대기 중 {pending}")
+    if failed:
+        status_parts.append(f"실패 {failed}")
+    st.markdown(f"### 등록된 테이블 ({' | '.join(status_parts)})")
 
     for table in tables:
+        load_status = table.get("load_status", "loaded")
         with st.container(border=True):
             col1, col2 = st.columns([4, 1])
             with col1:
-                st.markdown(f"**{table['table_name']}**")
+                # 상태 뱃지
+                if load_status == "pending":
+                    badge = "🟡 대기"
+                elif load_status == "loaded":
+                    badge = "🟢 적재됨"
+                else:
+                    badge = "🔴 실패"
+
+                st.markdown(f"**{table['table_name']}** {badge}")
                 st.caption(
                     f"원본: {table.get('source_file', 'N/A')} | "
                     f"행: {table.get('row_count', 0):,} | "
@@ -60,6 +81,20 @@ def _render_tables_tab():
                 if table.get("description"):
                     st.caption(f"설명: {table['description']}")
             with col2:
+                if load_status == "pending":
+                    if st.button(
+                        "▶ 적재",
+                        key=f"load_table_{table['table_name']}",
+                        use_container_width=True,
+                    ):
+                        _load_table_on_demand(table["table_name"])
+                elif load_status == "failed":
+                    if st.button(
+                        "🔄 재시도",
+                        key=f"retry_table_{table['table_name']}",
+                        use_container_width=True,
+                    ):
+                        _load_table_on_demand(table["table_name"])
                 if st.button(
                     "🗑 삭제 요청",
                     key=f"del_table_{table['table_name']}",
@@ -154,6 +189,20 @@ def _render_images_tab():
                         img.get("source_file", ""),
                         {"thumbnail_path": img.get("thumbnail_path", "")},
                     )
+
+
+def _load_table_on_demand(table_name: str):
+    """pending/failed 테이블을 수동으로 DB에 적재."""
+    try:
+        from watcher.loader.on_demand_loader import load_table
+        result = load_table(table_name)
+        if result["success"]:
+            st.success(result["message"])
+            st.rerun()
+        else:
+            st.error(result["message"])
+    except Exception as e:
+        st.error(f"적재 중 오류가 발생했습니다: {str(e)[:200]}")
 
 
 def _request_delete(

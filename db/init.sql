@@ -39,6 +39,7 @@ CREATE TABLE IF NOT EXISTS catalog_tables (
     sample_values       JSONB,                              -- 컬럼별 샘플 값 (예: {"product": ["A상품","B상품"]})
     numeric_ratio       FLOAT,                              -- 숫자 컬럼 비율 (0.0~1.0, 스마트 분류 근거)
     avg_text_length     FLOAT,                              -- 텍스트 셀 평균 길이 (스마트 분류 근거)
+    load_status         VARCHAR(20) DEFAULT 'loaded',       -- pending: 메타데이터만 등록, loaded: DB 적재 완료, failed: 적재 실패 (기본값 loaded: 기존 행 보호, 파일 감지 시 pending 명시)
     created_at      TIMESTAMPTZ DEFAULT NOW(),
     updated_at      TIMESTAMPTZ DEFAULT NOW()
 );
@@ -74,6 +75,7 @@ CREATE TABLE IF NOT EXISTS catalog_documents (
 -- ALTER TABLE catalog_tables ADD COLUMN IF NOT EXISTS numeric_ratio FLOAT;
 -- ALTER TABLE catalog_tables ADD COLUMN IF NOT EXISTS avg_text_length FLOAT;
 -- CREATE INDEX IF NOT EXISTS idx_catalog_tables_tags ON catalog_tables USING GIN (tags);
+-- ALTER TABLE catalog_tables ADD COLUMN IF NOT EXISTS load_status VARCHAR(20) DEFAULT 'loaded';  -- 기존 테이블은 이미 적재됨
 
 -- ============================================
 -- 1a. 문서 청크 캐시 (원문 텍스트 청크를 PostgreSQL에 캐시)

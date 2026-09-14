@@ -77,13 +77,18 @@ def get_all_tables_summary() -> str:
         column_descs = table.get("column_descriptions")
         source_file = table.get("source_file", "")
 
-        # 외부 테이블 표시
-        ext_label = ""
+        # 외부 테이블 / 미적재 테이블 표시
+        status_label = ""
         if source_file.startswith("external:"):
-            ext_label = " [EXTERNAL]"
+            status_label = " [EXTERNAL]"
+        load_status = table.get("load_status", "loaded")
+        if load_status == "pending":
+            status_label = " [PENDING - 미적재, 쿼리 시 자동 적재됨]"
+        elif load_status == "failed":
+            status_label = " [FAILED - 적재 실패]"
 
         # Basic info
-        lines.append(f"### {idx}. {table_name} ({row_count:,} rows){ext_label}")
+        lines.append(f"### {idx}. {table_name} ({row_count:,} rows){status_label}")
 
         # Description (Rich Catalog)
         if description:
