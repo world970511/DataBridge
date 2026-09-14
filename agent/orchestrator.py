@@ -40,6 +40,7 @@ from agent.tools.list_tables import get_table_names, get_table_tags, get_table_c
 from agent.tools.search_docs import get_document_names
 from agent.tools.search_images import get_image_names
 from agent.translator import detect_language, translate_if_needed
+from agent.conversation import build_context, is_followup, contextualize_question
 from agent import sql_agent, doc_agent, image_agent
 
 logger = logging.getLogger(__name__)
@@ -154,7 +155,11 @@ You MUST respond with exactly one of DATA, DOCUMENT, IMAGE, or BOTH in uppercase
 """
 
 
-def process_query(question: str, user_id: str = "system") -> dict:
+def process_query(
+    question: str,
+    user_id: str = "system",
+    history: list[dict] | None = None,
+) -> dict:
     """
     사용자 자연어 질의의 의도를 분류하고 적절한 에이전트를 호출하여 응답을 반환.
 
@@ -171,6 +176,9 @@ def process_query(question: str, user_id: str = "system") -> dict:
                   예: "sales 테이블에서 총 매출 보여줘"
         user_id: 요청한 사용자의 username. 기본값 'system'.
                  SQL 에이전트에서 승인 요청 생성 시 요청자로 기록됩니다.
+        history: 현재 질의 이전의 채팅 이력 (ui/chat.py chat_history 형식).
+                 후속 질의("그중 서울만")면 이력을 반영해 독립 질의로 재작성한 뒤
+                 기존 파이프라인으로 처리합니다. None이면 단발 질의로 처리합니다.
 
     Returns:
         에이전트 처리 결과 딕셔너리. 각 에이전트의 결과 형식을 따르되,
@@ -179,6 +187,7 @@ def process_query(question: str, user_id: str = "system") -> dict:
             "intent": str,     — 분류된 의도 ("data", "document", "composite")
             "success": bool,   — 처리 성공 여부
             "answer": str,     — 사용자에게 표시할 응답
+            "resolved_question": str | None — 맥락 반영으로 재작성된 질의 (재작성 안 했으면 None)
             ...                — 에이전트별 추가 필드 (sql, data, sources 등)
         }
 
@@ -194,6 +203,23 @@ def process_query(question: str, user_id: str = "system") -> dict:
     # 사용자 입력 언어 감지 (영어가 아니면 최종 응답 번역)
     query_lang = detect_language(question)
 
+    # 대화 맥락 반영: 후속 질의면 독립 질의로 재작성해서 이후 단계에 사용
+    context = build_context(history)
+    followup = is_followup(question, context)
+    resolved_question = None
+    if followup:
+        rewritten = contextualize_question(question, context)
+        if rewritten.strip() != question.strip():
+            resolved_question = rewritten
+            question = rewritten
+
+    result = _route_query(question, user_id, query_lang, context if followup else None)
+    result["resolved_question"] = resolved_question
+    return result
+
+
+def _route_query(question: str, user_id: str, query_lang: str, context: dict | None) -> dict:
+    """의도 분류 후 에이전트 호출. context는 후속 질의일 때만 전달됩니다."""
     intent = classify_intent(question)
 
     log_action(
@@ -201,7 +227,7 @@ def process_query(question: str, user_id: str = "system") -> dict:
         query_text=question,
         status="success",
         user_id=user_id,
-        metadata={"intent": intent, "query_lang": query_lang},
+        metadata={"intent": intent, "query_lang": query_lang, "followup": context is not None},
     )
 
     logger.info(f"Query intent classified: intent={intent}, lang={query_lang}, question='{question[:50]}...'")
@@ -224,7 +250,7 @@ def process_query(question: str, user_id: str = "system") -> dict:
         return _process_job_query(question, user_id)
 
     if intent == "data":
-        result = sql_agent.process(question, user_id=user_id)
+        result = sql_agent.process(question, user_id=user_id, context=context)
         result["intent"] = "data"
     elif intent == "document":
         result = doc_agent.process(question)

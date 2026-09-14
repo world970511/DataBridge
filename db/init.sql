@@ -314,6 +314,29 @@ CREATE INDEX IF NOT EXISTS idx_noti_log_event ON notification_log(event_type);
 -- CREATE TABLE IF NOT EXISTS notification_subscriptions ( ... );  -- 위 DDL 참조
 -- CREATE TABLE IF NOT EXISTS notification_log ( ... );            -- 위 DDL 참조
 
+-- ============================================
+-- 대화 이력 (채팅 세션/메시지 — 새로고침 후에도 대화 맥락 유지)
+-- ============================================
+-- agent/chat_store.py가 기존 배포에서도 CREATE TABLE IF NOT EXISTS로 자동 생성합니다.
+CREATE TABLE IF NOT EXISTS chat_sessions (
+    id          SERIAL PRIMARY KEY,
+    user_id     VARCHAR(100) NOT NULL,
+    title       VARCHAR(200),
+    created_at  TIMESTAMPTZ DEFAULT NOW(),
+    updated_at  TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_chat_sessions_user ON chat_sessions(user_id, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+    id          BIGSERIAL PRIMARY KEY,
+    session_id  INTEGER NOT NULL REFERENCES chat_sessions(id) ON DELETE CASCADE,
+    role        VARCHAR(20) NOT NULL,       -- 'user', 'assistant'
+    content     TEXT,
+    payload     JSONB,                      -- sql, intent, tables, data(최대 200행) 등
+    created_at  TIMESTAMPTZ DEFAULT NOW()
+);
+CREATE INDEX IF NOT EXISTS idx_chat_messages_session ON chat_messages(session_id, id);
+
 -- 초기 설정값 삽입 (ON CONFLICT로 중복 방지)
 INSERT INTO llm_settings (setting_key, setting_value, description) VALUES
     ('orchestrator_provider', 'ollama', '오케스트레이터 LLM 프로바이더 (ollama/openai/anthropic)'),

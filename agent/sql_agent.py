@@ -37,6 +37,7 @@ import re
 
 from agent._llm import generate
 from agent._audit import log_action
+from agent.conversation import format_sql_context
 from agent.tools.query_db import validate_sql, execute_select, execute_write
 from agent.tools.list_tables import get_all_tables_summary
 from approval.sql_classifier import classify_sql, SqlCategory
@@ -74,7 +75,7 @@ Rules:
 """
 
 
-def process(question: str, user_id: str = "system") -> dict:
+def process(question: str, user_id: str = "system", context: dict | None = None) -> dict:
     """
     자연어 질의를 SQL로 변환하여 4단계 분류 후 실행/승인요청하는 전체 파이프라인.
 
@@ -93,6 +94,9 @@ def process(question: str, user_id: str = "system") -> dict:
     Args:
         question: 사용자의 자연어 데이터 관련 질의.
         user_id: 요청한 사용자의 username. 기본값 'system'.
+        context: 후속 질의일 때 오케스트레이터가 넘기는 대화 컨텍스트
+                 (agent.conversation.build_context). 직전 SQL을 프롬프트에 포함해
+                 "그중 서울만" 같은 요청을 직전 SQL 수정으로 처리합니다.
 
     Returns:
         처리 결과 딕셔너리:
@@ -106,6 +110,7 @@ def process(question: str, user_id: str = "system") -> dict:
             "agent": "sql",             — 처리한 에이전트 식별자
             "sql_category": str | None, — SQL 위험도 분류
             "approval_id": int | None,  — 승인 요청 ID (NEEDS_APPROVAL 시)
+            "tables": list[str],        — SQL이 참조한 테이블 (대화 컨텍스트용)
         }
     """
     # 1. 질의 접수 로그
@@ -122,6 +127,9 @@ def process(question: str, user_id: str = "system") -> dict:
 
     # 3. LLM으로 SQL 생성 (에이전트용 모델 사용 - 데이터 보안)
     system_prompt = _SQL_SYSTEM_PROMPT.format(schema=schema)
+    sql_context = format_sql_context(context)
+    if sql_context:
+        system_prompt += "\n" + sql_context + "\n"
     llm_response = generate(
         prompt=f"Convert the following question to SQL:\n\n{question}",
         system=system_prompt,
@@ -175,13 +183,16 @@ def process(question: str, user_id: str = "system") -> dict:
 
     # 6. 분류에 따른 처리
     if category == SqlCategory.SAFE:
-        return _handle_safe(question, sql, user_id)
+        result = _handle_safe(question, sql, user_id)
     elif category == SqlCategory.AUTO_ALLOWED:
-        return _handle_auto_allowed(question, sql, user_id)
+        result = _handle_auto_allowed(question, sql, user_id)
     elif category == SqlCategory.NEEDS_APPROVAL:
-        return _handle_needs_approval(question, sql, user_id, reason)
+        result = _handle_needs_approval(question, sql, user_id, reason)
     else:  # FORBIDDEN
-        return _handle_forbidden(question, sql, user_id, reason)
+        result = _handle_forbidden(question, sql, user_id, reason)
+
+    result["tables"] = _extract_referenced_tables(sql)
+    return result
 
 
 def _handle_safe(question: str, sql: str, user_id: str) -> dict:
